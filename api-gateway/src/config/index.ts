@@ -6,10 +6,16 @@ interface Config {
   GATEWAY_JWT_SECRET: string;
   GATEWAY_JWT_EXPIRES_IN: string;
   LOG_LEVEL: string;
-  REDIS_URL: string;
+  REDIS_HOST: string;
+  REDIS_PORT: number;
+  REDIS_PASSWORD: string | undefined;
   AUTH_SERVICE_URL: string;
   BOOKS_SERVICE_URL: string;
   STREAM_SERVICE_URL: string;
+  /** Comma-separated list of browser origins allowed to send credentials. */
+  FRONTEND_URLS: string[];
+  RATE_LIMIT_WINDOW_MINUTES: number;
+  RATE_LIMIT_MAX_REQUESTS: number;
 }
 
 export const config: Config = {
@@ -22,10 +28,23 @@ export const config: Config = {
     process.env.GATEWAY_JWT_SECRET || 'your-default-gateway-secret-key',
   GATEWAY_JWT_EXPIRES_IN: process.env.GATEWAY_JWT_EXPIRES_IN || '1m',
   LOG_LEVEL: process.env.LOG_LEVEL || 'info',
-  REDIS_URL: process.env.REDIS_URL || 'redis://localhost:6379',
+  REDIS_HOST: process.env.REDIS_HOST || 'localhost',
+  REDIS_PORT: Number(process.env.REDIS_PORT) || 6379,
+  REDIS_PASSWORD: process.env.REDIS_PASSWORD || undefined,
   AUTH_SERVICE_URL: process.env.AUTH_SERVICE_URL || 'http://localhost:3001',
+  // ACCOUNTS_/TRANSACTION_ names are legacy fallbacks from the banking template
   BOOKS_SERVICE_URL:
-    process.env.ACCOUNTS_SERVICE_URL || 'http://localhost:3002',
+    process.env.BOOKS_SERVICE_URL ||
+    process.env.ACCOUNTS_SERVICE_URL ||
+    'http://localhost:3002',
   STREAM_SERVICE_URL:
-    process.env.TRANSACTION_SERVICE_URL || 'http://localhost:3003',
+    process.env.STREAM_SERVICE_URL ||
+    process.env.TRANSACTION_SERVICE_URL ||
+    'http://localhost:3003',
+  FRONTEND_URLS: (process.env.FRONTEND_URL || 'http://localhost:8080')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  RATE_LIMIT_WINDOW_MINUTES: Number(process.env.RATE_LIMIT_WINDOW) || 15,
+  RATE_LIMIT_MAX_REQUESTS: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 1000,
 };

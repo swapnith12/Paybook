@@ -1,8 +1,7 @@
-import {Redis , type RedisOptions }from 'ioredis';
+import { Redis, type RedisOptions } from 'ioredis';
 import { config } from '.';
 import logger from './logger';
-import { loadEnvFile } from 'node:process';
-loadEnvFile(".env.example")
+
 class RedisClient {
   private static instance: Redis;
   private static isConnected = false;
@@ -12,9 +11,9 @@ class RedisClient {
   public static getInstance(): Redis {
     if (!RedisClient.instance) {
       const options: RedisOptions = {
-        host: "localhost",
-        port: 6379,
-        password: process.env.REDIS_PASSWORD,
+        host: config.REDIS_HOST,
+        port: config.REDIS_PORT,
+        password: config.REDIS_PASSWORD,
         retryStrategy: (times: number) => {
           return Math.min(times * 50, 2000);
         },

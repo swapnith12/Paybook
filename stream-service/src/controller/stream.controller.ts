@@ -32,7 +32,10 @@ export const streamBook = async (req: Request, res: Response) => {
 
       res.status(200);
       res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Length', cloudResponse.headers['content-length'] || '');
+      res.setHeader('Content-Disposition', 'inline');
+      if (cloudResponse.headers['content-length']) {
+        res.setHeader('Content-Length', cloudResponse.headers['content-length']);
+      }
       res.setHeader('Accept-Ranges', 'bytes');
 
       sendKafkaEvent(id, ip, userAgent);
@@ -49,6 +52,7 @@ export const streamBook = async (req: Request, res: Response) => {
 
     res.status(206);
     res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline');
     res.setHeader('Accept-Ranges', 'bytes');
 
     if (cloudResponse.headers['content-range']) {

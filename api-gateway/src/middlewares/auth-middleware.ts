@@ -15,7 +15,7 @@ export const authenticate: RequestHandler = (req, res, next) => {
   redis.get(`session:${sessionId}`)
     .then((userData) => {
       if (!userData) {
-        res.clearCookie("sessionId");
+        res.clearCookie("sessionId", { path: "/" });
         res.status(401).json({
           success: false,
           message: "Session expired or invalid",
@@ -33,4 +33,16 @@ export const authenticate: RequestHandler = (req, res, next) => {
         message: "Internal server error",
       });
     });
+};
+
+/** Must run after `authenticate`. */
+export const requireAdmin: RequestHandler = (req, res, next) => {
+  if (!req.user?.isAdmin) {
+    res.status(403).json({
+      success: false,
+      message: "Forbidden - admin only",
+    });
+    return;
+  }
+  next();
 };

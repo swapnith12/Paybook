@@ -14,8 +14,19 @@ import cookieParser from 'cookie-parser';
 
 const app = express();
 
-app.use(helmet());
-app.use(cors());
+app.use(
+  helmet({
+    // Responses (e.g. the PDF stream) may be embedded by the frontend.
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    frameguard: false,
+  })
+);
+app.use(
+  cors({
+    origin: config.FRONTEND_URLS,
+    credentials: true,
+  })
+);
 app.use(limiter);
 app.use(cookieParser())
 

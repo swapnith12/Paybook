@@ -1,13 +1,20 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import passport from 'passport';
-import '../../Auth/google.strategy.js';
+import { isGoogleConfigured } from '../../Auth/google.strategy.js';
 import { prisma } from '../../utils/prisma.js';
 import { isAuthenticated } from '../../middleware/auth.middleware.js';
-import RedisClient from '../../config/redis.js';
-import crypto from 'crypto';
+import {
+  createSession,
+  destroySession,
+  SESSION_COOKIE,
+  type SessionUser,
+} from '../../utils/session.js';
+import { findDummyUser, isDummyLoginEnabled } from '../../config/dummyUsers.js';
 
 const router = Router();
+
+const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:8080';
 
 /**
  * 🔐 Get Current Logged-in User
@@ -19,45 +26,66 @@ router.get('/me', isAuthenticated, async (req: Request, res: Response) => {
   });
 });
 
+/**
+ * 🧪 Dummy email/password login (development).
+ * Creates a Redis session identical to the Google flow.
+ */
+router.post('/login', async (req: Request, res: Response) => {
+  if (!isDummyLoginEnabled()) {
+    return res.status(404).json({ success: false, message: 'Password login is disabled' });
+  }
 
-router.get(
-  '/google',
-  passport.authenticate('google', {
-    scope: ['profile', 'email'],
-  })
-);
+  const { email, password } = (req.body ?? {}) as { email?: string; password?: string };
+
+  if (!email || !password) {
+    return res.status(400).json({ success: false, message: 'Email and password are required' });
+  }
+
+  const dummy = findDummyUser(email, password);
+  if (!dummy) {
+    return res.status(401).json({ success: false, message: 'Invalid email or password' });
+  }
+
+  try {
+    const { password: _pw, ...user } = dummy;
+    await createSession(res, user);
+    return res.status(200).json({ success: true, user });
+  } catch (error) {
+    console.error('Dummy login error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+});
+
+router.get('/google', (req: Request, res: Response, next) => {
+  if (!isGoogleConfigured) {
+    return res.status(503).json({
+      success: false,
+      message: 'Google login is not configured (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET missing)',
+    });
+  }
+  return passport.authenticate('google', { scope: ['profile', 'email'], session: false })(req, res, next);
+});
 
 router.get(
   '/oauth2/redirect/google',
-  passport.authenticate('google', { session: false, failureRedirect: '/google' }),
+  (req: Request, res: Response, next) => {
+    if (!isGoogleConfigured) {
+      return res.redirect(`${FRONTEND_URL}/login?error=google_not_configured`);
+    }
+    return passport.authenticate('google', {
+      session: false,
+      failureRedirect: `${FRONTEND_URL}/login?error=google_failed`,
+    })(req, res, next);
+  },
   async (req: Request, res: Response) => {
     try {
       if (!req.user) {
-        return res.status(401).json({
-          success: false,
-          message: 'Authentication failed',
-        });
+        return res.redirect(`${FRONTEND_URL}/login?error=google_failed`);
       }
 
-     
-      const sessionId = crypto.randomUUID();
+      await createSession(res, req.user as SessionUser);
 
-      await RedisClient.set(
-        `session:${sessionId}`,
-        JSON.stringify(req.user),
-        'EX',
-        60 * 60 * 24 
-      );
-
-     
-      res.cookie('sessionId', sessionId, {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: false,
-        maxAge: 1000 * 60 * 60 * 24,
-      });
-
-      return res.redirect('http://localhost:3000');
+      return res.redirect(FRONTEND_URL);
     } catch (error) {
       console.error('OAuth callback error:', error);
       return res.status(500).json({
@@ -67,7 +95,6 @@ router.get(
     }
   }
 );
-
 
 router.post(
   '/makeAdmin',
@@ -113,32 +140,24 @@ router.post(
   }
 );
 
+/**
+ * Logout is idempotent: it clears whatever session exists and never 401s.
+ */
+router.post('/logout', async (req: Request, res: Response) => {
+  try {
+    await destroySession(res, req.cookies?.[SESSION_COOKIE]);
 
-router.post(
-  '/logout',
-  isAuthenticated,
-  async (req: Request, res: Response) => {
-    try {
-      const sessionId = req.cookies?.sessionId;
-
-      if (sessionId) {
-        await RedisClient.del(`session:${sessionId}`);
-      }
-
-      res.clearCookie('sessionId');
-
-      return res.status(200).json({
-        success: true,
-        message: 'Logged out successfully',
-      });
-    } catch (error) {
-      console.error('Logout error:', error);
-      return res.status(500).json({
-        success: false,
-        message: 'Logout failed',
-      });
-    }
+    return res.status(200).json({
+      success: true,
+      message: 'Logged out successfully',
+    });
+  } catch (error) {
+    console.error('Logout error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Logout failed',
+    });
   }
-);
+});
 
 export default router;

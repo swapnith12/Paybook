@@ -1,4 +1,5 @@
-import Express, { Router} from 'express';
+import 'dotenv/config';
+import Express from 'express';
 import { createHandler } from 'graphql-http/lib/use/express';
 import passport from 'passport'
 import { ruruHTML } from 'ruru/server';
@@ -9,7 +10,7 @@ import Authroutes from './routes/Auth/routes.auth.js'
 import cookieParser from 'cookie-parser'
 
 
-const PORT = 3001;
+const PORT = Number(process.env.PORT) || 3001;
 
 const app = Express();
 
@@ -26,6 +27,10 @@ app.all('/graphql',createHandler({
 app.get('/', (req, res) => {
   res.type('html');
   res.end(ruruHTML({}));
+});
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok' });
 });
 
 app.use('/api/v1/auth',Authroutes)

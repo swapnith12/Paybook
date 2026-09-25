@@ -65,7 +65,12 @@ export const BookScalarFieldEnum = {
   fileUrl: 'fileUrl',
   createdAt: 'createdAt',
   updatedAt: 'updatedAt',
-  TotalPages: 'TotalPages'
+  TotalPages: 'TotalPages',
+  author: 'author',
+  genre: 'genre',
+  description: 'description',
+  coverUrl: 'coverUrl',
+  publishedYear: 'publishedYear'
 } as const
 
 export type BookScalarFieldEnum = (typeof BookScalarFieldEnum)[keyof typeof BookScalarFieldEnum]

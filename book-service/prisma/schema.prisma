@@ -12,7 +12,7 @@ generator client {
 datasource db {
   provider = "mongodb"
   url = env("DATABASE_URL")
-  //error due to prisma latest versions changes ignore 
+  //error due to prisma latest versions changes ignore
 }
 
 model Book {
@@ -24,6 +24,12 @@ model Book {
   updatedAt     DateTime @default(now())
   TotalPages        Int
 
+  // Catalog metadata (optional so existing documents keep working)
+  author        String?
+  genre         String?
+  description   String?
+  coverUrl      String?
+  publishedYear Int?
+
   @@map("Books")
 }
-

@@ -5,8 +5,9 @@ declare global {
     interface Request {
       user?: {
         id: string;
-        name: string;
-        googleId: string;
+        name: string | null;
+        email?: string | null;
+        googleId?: string | null;
         isAdmin: boolean;
       };
     }
