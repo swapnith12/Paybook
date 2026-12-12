@@ -44,7 +44,9 @@ services:
     depends_on:
       - zookeeper
     ports:
-      - "9092:9092"
+      # Host clients (npm run dev) hit the PLAINTEXT_HOST listener, which
+      # advertises localhost:9092. Containers use kafka:9092.
+      - "9092:29092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -60,6 +62,51 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
 
     restart: unless-stopped
+
+  # -----------------------------
+  # Application services (same images as ECS)
+  #   docker compose --profile apps up --build
+  # Each reads its own .env, with hostnames overridden for the compose network.
+  # -----------------------------
+  api-gateway:
+    profiles: [apps]
+    build: ./api-gateway
+    env_file: ./api-gateway/.env
+    environment:
+      REDIS_HOST: redis
+      AUTH_SERVICE_URL: http://auth-service:3001
+      BOOKS_SERVICE_URL: http://book-service:3002
+      STREAM_SERVICE_URL: http://stream-service:3003
+    ports: ["3000:3000"]
+    depends_on: [redis, auth-service, book-service, stream-service]
+
+  auth-service:
+    profiles: [apps]
+    build: ./Auth_service
+    env_file: ./Auth_service/.env
+    environment:
+      PORT: "3001"
+      REDIS_HOST: redis
+
+  book-service:
+    profiles: [apps]
+    build: ./book-service
+    env_file: ./book-service/.env
+    environment:
+      PORT: "3002"
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      KAFKA_BROKER: kafka:9092
+    depends_on: [redis, kafka]
+
+  stream-service:
+    profiles: [apps]
+    build: ./stream-service
+    env_file: ./stream-service/.env
+    environment:
+      PORT: "3003"
+      KAFKA_BROKER: kafka:9092
+    depends_on: [kafka]
 
 volumes:
   redis_data:

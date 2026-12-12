@@ -1,7 +1,7 @@
 import { Kafka, Producer, Consumer, Admin, logLevel } from "kafkajs";
-import  {loadEnvFile} from "node:process";
+// loadEnvFile() throws when no .env exists (containers get env vars from ECS).
+import "dotenv/config";
 
-loadEnvFile()
 class KafkaService {
   private kafka: Kafka;
   private producer: Producer;

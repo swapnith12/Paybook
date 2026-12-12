@@ -14,6 +14,10 @@ import cookieParser from 'cookie-parser';
 
 const app = express();
 
+// Behind the AWS ALB the client IP arrives in X-Forwarded-For. Without this,
+// every user shares the ALB's IP and therefore one rate-limit bucket.
+app.set('trust proxy', config.TRUST_PROXY_HOPS);
+
 app.use(
   helmet({
     // Responses (e.g. the PDF stream) may be embedded by the frontend.

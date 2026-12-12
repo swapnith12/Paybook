@@ -10,8 +10,8 @@ class RedisClient {
   public static getInstance(): Redis {
     if (!RedisClient.instance) {
       const options: RedisOptions = {
-        host: "localhost",
-        port: 6379,
+        host: process.env.REDIS_HOST || "localhost",
+        port: Number(process.env.REDIS_PORT) || 6379,
         password: process.env.REDIS_PASSWORD,
         retryStrategy: (times: number) => {
           return Math.min(times * 50, 2000);

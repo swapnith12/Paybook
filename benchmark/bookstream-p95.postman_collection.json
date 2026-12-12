@@ -1,0 +1,125 @@
+{
+  "info": {
+    "name": "BookStream - p95 latency (Redis cache vs direct MongoDB)",
+    "description": "Run with the Collection Runner (e.g. 101 iterations; iteration 0 is warm-up). The last iteration prints p50/p95/p99 per request in the test results and console. For 4 concurrent users use Postman Performance testing (4 virtual users) or benchmark/p95.mjs. Set baseUrl to https://api.<your-domain> and bookId to any book id.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Record this request's latency; on the last runner iteration, report p50/p95.",
+          "const name = pm.info.requestName;",
+          "const key = \"lat:\" + name;",
+          "const arr = JSON.parse(pm.collectionVariables.get(key) || \"[]\");",
+          "if (pm.info.iteration > 0) arr.push(pm.response.responseTime); // iteration 0 = warm-up",
+          "pm.collectionVariables.set(key, JSON.stringify(arr));",
+          "pm.test(\"200 OK\", () => pm.response.to.have.status(200));",
+          "if (name.startsWith(\"Cached\") && pm.info.iteration > 0) {",
+          "  pm.test(\"served from Redis (X-Cache: HIT)\", () => pm.expect(pm.response.headers.get(\"X-Cache\")).to.eql(\"HIT\"));",
+          "}",
+          "if (pm.info.iteration === pm.info.iterationCount - 1 && arr.length) {",
+          "  const s = [...arr].sort((a, b) => a - b);",
+          "  const pct = (p) => s[Math.min(s.length, Math.max(1, Math.ceil(p / 100 * s.length))) - 1];",
+          "  const summary = `${name}: n=${s.length} p50=${pct(50)}ms p95=${pct(95)}ms p99=${pct(99)}ms`;",
+          "  console.log(summary);",
+          "  pm.test(summary, () => true);",
+          "  pm.collectionVariables.unset(key);",
+          "}"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "bookId",
+      "value": "REPLACE_WITH_A_BOOK_ID"
+    }
+  ],
+  "item": [
+    {
+      "name": "Direct - list books (MongoDB only)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/books/direct/allBooks",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "books",
+            "direct",
+            "allBooks"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Cached - list books (Redis)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/books/allBooks",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "books",
+            "allBooks"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Direct - book by id (MongoDB only)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/books/direct/{{bookId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "books",
+            "direct",
+            "{{bookId}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Cached - book by id (Redis)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/books/{{bookId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "books",
+            "{{bookId}}"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,170 @@
+name: Backend CI/CD (ECR + ECS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "api-gateway/**"
+      - "Auth_service/**"
+      - "book-service/**"
+      - "stream-service/**"
+      - "infra/backend.yml"
+      - "benchmark/**"
+      - ".github/workflows/backend-deploy.yml"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # GitHub OIDC -> AWS role; no long-lived AWS keys in GitHub
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  STACK_NAME: bookstream-backend
+
+jobs:
+  # ------------------------------------------------------------------ verify
+  typecheck:
+    name: Type-check ${{ matrix.dir }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [api-gateway, Auth_service, book-service, stream-service]
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ matrix.dir }}/package-lock.json
+      - run: npm ci
+      - name: Generate Prisma client
+        if: hashFiles(format('{0}/prisma/schema.prisma', matrix.dir)) != ''
+        run: npx prisma generate
+        env:
+          DATABASE_URL: mongodb://ci-placeholder:27017/db
+      - run: npx tsc --noEmit -p .
+
+  # ------------------------------------------------- build (+ push on main)
+  image:
+    name: Image ${{ matrix.repo }}
+    needs: typecheck
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { dir: api-gateway, repo: api-gateway }
+          - { dir: Auth_service, repo: auth-service }
+          - { dir: book-service, repo: book-service }
+          - { dir: stream-service, repo: stream-service }
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        if: env.PUSH == 'true'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repository exists
+        if: env.PUSH == 'true'
+        run: |
+          aws ecr describe-repositories --repository-names "bookstream/${{ matrix.repo }}" >/dev/null 2>&1 ||
+          aws ecr create-repository --repository-name "bookstream/${{ matrix.repo }}" \
+            --image-scanning-configuration scanOnPush=true >/dev/null
+
+      - name: Build${{ env.PUSH == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.dir }}
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.PUSH == 'true' && format('{0}/bookstream/{1}:{2}', steps.ecr.outputs.registry, matrix.repo, github.sha) || format('bookstream/{0}:ci', matrix.repo) }}
+          cache-from: type=gha,scope=${{ matrix.repo }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.repo }}
+
+  # -------------------------------------------------------------- deploy ECS
+  deploy:
+    needs: image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # CloudFormation registers new task definitions with the SHA-tagged images
+      # and waits until every ECS service is stable. The deployment circuit
+      # breaker rolls a service back automatically if its new tasks fail.
+      - name: Deploy CloudFormation stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file infra/backend.yml \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              ImageTag=${{ github.sha }} \
+              ApiDomainName=${{ vars.API_DOMAIN }} \
+              HostedZoneId=${{ vars.HOSTED_ZONE_ID }} \
+              FrontendOrigin=https://${{ vars.APP_DOMAIN }} \
+              AppSecretArn=${{ vars.APP_SECRET_ARN }} \
+              EnableGoogleLogin=${{ vars.ENABLE_GOOGLE_LOGIN || 'false' }}
+
+      - name: Show stack events on failure
+        if: failure()
+        run: |
+          aws cloudformation describe-stack-events --stack-name "$STACK_NAME" --max-items 25 \
+            --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" --output table
+
+  # --------------------------------------------- smoke + 4-user load test
+  verify-deployment:
+    needs: deploy
+    runs-on: ubuntu-latest
+    env:
+      API: https://${{ vars.API_DOMAIN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Smoke test through Route 53 -> ALB -> gateway
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS "$API/health" && break
+            sleep 6
+          done
+          curl -fsS -o /dev/null -w "allBooks (cached): %{http_code} in %{time_total}s\n" "$API/api/v1/books/allBooks"
+          curl -fsS -o /dev/null -w "allBooks (direct): %{http_code} in %{time_total}s\n" "$API/api/v1/books/direct/allBooks"
+
+      - name: Load test, 4 concurrent users (p95 cached vs direct)
+        run: node benchmark/p95.mjs --base "$API" --users 4 --iterations 50
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p95-after-deploy-${{ github.sha }}
+          path: benchmark/results/

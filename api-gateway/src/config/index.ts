@@ -16,6 +16,8 @@ interface Config {
   FRONTEND_URLS: string[];
   RATE_LIMIT_WINDOW_MINUTES: number;
   RATE_LIMIT_MAX_REQUESTS: number;
+  /** Reverse proxies in front of the gateway: 1 behind an ALB, 0 locally. */
+  TRUST_PROXY_HOPS: number;
 }
 
 export const config: Config = {
@@ -47,4 +49,5 @@ export const config: Config = {
     .filter(Boolean),
   RATE_LIMIT_WINDOW_MINUTES: Number(process.env.RATE_LIMIT_WINDOW) || 15,
   RATE_LIMIT_MAX_REQUESTS: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 1000,
+  TRUST_PROXY_HOPS: Number(process.env.TRUST_PROXY_HOPS) || 0,
 };

@@ -1,8 +1,17 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import cloudinary from '../config';
 import { prisma } from '../config/prisma';
 import multer from 'multer';
 import streamifier from "streamifier";
+import {
+  getAllBooksCached,
+  getBookCached,
+  invalidate,
+  loadAllBooksFromDb,
+  loadBookFromDb,
+  type CacheStatus,
+} from '../cache/bookCache';
+import { publishCatalogEvent, type CatalogEvent } from '../config/kafka';
 
 const router = Router();
 const upload = multer({
@@ -74,12 +83,61 @@ const parseMetadata = (body: Record<string, unknown>) => ({
   publishedYear: toOptionalInt(body.publishedYear),
 });
 
-router.get("/allBooks", async (_req, res) => {
+/** Send a pre-serialised JSON body with cache diagnostics for Postman / the benchmark. */
+const sendJson = (res: Response, json: string, cache: CacheStatus | "NONE", startedAt: bigint) => {
+  const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
+  res
+    .status(200)
+    .set({
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Cache": cache,
+      "Server-Timing": `app;dur=${ms.toFixed(1)};desc="cache ${cache}"`,
+    })
+    .send(json);
+};
+
+/** Fire after a successful write: drop stale cache now, re-warm via Kafka. */
+const afterWrite = async (type: CatalogEvent["type"], bookId: string) => {
+  await invalidate(bookId);
+  publishCatalogEvent({ type, bookId, timestamp: Date.now() });
+};
+
+// ---------------------------------------------------------------------------
+// Baseline endpoints: MongoDB only. No Redis, no Kafka.
+// Same queries and payload as the cached routes, so the two are directly
+// comparable in the p95 benchmark. Must be registered before "/:id".
+// ---------------------------------------------------------------------------
+router.get("/direct/allBooks", async (_req, res) => {
+  const startedAt = process.hrtime.bigint();
   try {
-    const books = await prisma.book.findMany({
-      orderBy: { createdAt: "desc" },
-    });
-    res.json(books);
+    sendJson(res, JSON.stringify(await loadAllBooksFromDb()), "NONE", startedAt);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Failed to load books" });
+  }
+});
+
+router.get("/direct/:id", async (req, res) => {
+  const startedAt = process.hrtime.bigint();
+  try {
+    const book = await loadBookFromDb(req.params.id.toString());
+    if (!book) return res.status(404).json({ message: "Book not found" });
+    sendJson(res, JSON.stringify(book), "NONE", startedAt);
+  } catch (error) {
+    // Prisma throws on malformed ObjectIds; treat as not found.
+    console.error(error);
+    res.status(404).json({ message: "Book not found" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Cached endpoints (used by the frontend): Redis cache-aside, Kafka re-warm.
+// ---------------------------------------------------------------------------
+router.get("/allBooks", async (_req, res) => {
+  const startedAt = process.hrtime.bigint();
+  try {
+    const { json, status } = await getAllBooksCached();
+    sendJson(res, json, status, startedAt);
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to load books" });
@@ -87,15 +145,11 @@ router.get("/allBooks", async (_req, res) => {
 });
 
 router.get("/:id", async (req, res) => {
+  const startedAt = process.hrtime.bigint();
   try {
-    const id = req.params.id.toString();
-    const book = await prisma.book.findUnique({ where: { id } });
-
-    if (!book) {
-      return res.status(404).json({ message: "Book not found" });
-    }
-
-    res.json(book);
+    const { json, status } = await getBookCached(req.params.id.toString());
+    if (json === null) return res.status(404).json({ message: "Book not found" });
+    sendJson(res, json, status, startedAt);
   } catch (error) {
     // Prisma throws on malformed ObjectIds; treat as not found.
     console.error(error);
@@ -129,6 +183,7 @@ router.post("/upload", upload.single("file"), async (req, res) => {
       },
     });
 
+    await afterWrite("BOOK_CREATED", book.id);
     res.status(201).json(book);
   } catch (error) {
     console.error(error);
@@ -180,6 +235,7 @@ router.put("/update/:id", upload.single("file"), async (req, res) => {
       data: updatedData,
     });
 
+    await afterWrite("BOOK_UPDATED", id);
     res.json(updatedBook);
   } catch (error) {
     console.error(error);
@@ -203,6 +259,7 @@ router.delete("/delete/:id", async (req, res) => {
 
     await prisma.book.delete({ where: { id } });
 
+    await afterWrite("BOOK_DELETED", id);
     res.json({ message: "Book deleted successfully" });
   } catch (error) {
     console.error(error);

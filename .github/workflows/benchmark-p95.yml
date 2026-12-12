@@ -1,0 +1,39 @@
+name: Benchmark p95 (cached vs direct)
+
+# Run on demand from the Actions tab. Results appear in the job summary and as
+# an artifact, so every number you quote has a reproducible run behind it.
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "API base URL (blank = https://<API_DOMAIN>)"
+        required: false
+      users:
+        description: Concurrent virtual users
+        default: "4"
+      iterations:
+        description: Iterations per user (each hits both endpoints x 2 scenarios)
+        default: "100"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run benchmark
+        run: |
+          node benchmark/p95.mjs \
+            --base "${{ inputs.base_url || format('https://{0}', vars.API_DOMAIN) }}" \
+            --users "${{ inputs.users }}" \
+            --iterations "${{ inputs.iterations }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p95-${{ github.run_id }}
+          path: benchmark/results/

@@ -1,0 +1,604 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  BookStream backend. Route 53 (api.<domain>) -> ALB (HTTPS) -> ECS Fargate
+  api-gateway -> auth / book / stream services, with Redis and Kafka running as
+  ECS services. Internal discovery via Cloud Map DNS (*.bookstream.local).
+  Images come from ECR, tagged with the git SHA by GitHub Actions.
+
+Parameters:
+  ImageTag:
+    Type: String
+    Description: Image tag to deploy (GitHub Actions passes the commit SHA).
+  ApiDomainName:
+    Type: String
+    Description: Public API hostname, e.g. api.example.com
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 public hosted zone that owns ApiDomainName.
+  FrontendOrigin:
+    Type: String
+    Description: Browser origin allowed by CORS and used for auth redirects, e.g. https://app.example.com
+  AppSecretArn:
+    Type: String
+    Description: >
+      Secrets Manager secret (JSON) with keys DATABASE_URL, REDIS_PASSWORD,
+      AUTH_JWT_SECRET, GATEWAY_JWT_SECRET, CLOUDINARY_NAME, CLOUDINARY_API_KEY,
+      CLOUDINARY_API_SECRET (and GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET if EnableGoogleLogin).
+  EnableGoogleLogin:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+  EnableDummyLogin:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+  RateLimitMaxRequests:
+    Type: Number
+    Default: 5000
+    Description: Requests per client IP per 15 minutes at the gateway (the p95 benchmark sends ~900).
+  GatewayDesiredCount:
+    Type: Number
+    Default: 1
+
+Conditions:
+  GoogleLogin: !Equals [!Ref EnableGoogleLogin, "true"]
+
+Mappings:
+  Net:
+    Vpc: { Cidr: 10.20.0.0/16 }
+    SubnetA: { Cidr: 10.20.0.0/24 }
+    SubnetB: { Cidr: 10.20.1.0/24 }
+
+Resources:
+  # ------------------------------------------------------------------ network
+  # Public subnets only (no NAT gateway, ~$35/month saved). Tasks get a public
+  # IP for outbound calls (MongoDB Atlas, Cloudinary, ECR) but security groups
+  # accept inbound traffic only from the ALB and from each other.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !FindInMap [Net, Vpc, Cidr]
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: bookstream }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !FindInMap [Net, SubnetA, Cidr]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: bookstream-a }]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !FindInMap [Net, SubnetB, Cidr]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: bookstream-b }]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable }
+
+  SubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable }
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP/HTTPS to the ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS tasks. Gateway reachable from the ALB; everything else only from other tasks.
+      VpcId: !Ref Vpc
+
+  GatewayFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3000
+      ToPort: 3000
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  TaskToTask:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref ServiceSecurityGroup
+
+  # ----------------------------------------------------------- ALB + Route 53
+  ApiCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref ApiDomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref ApiDomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: "120" } # long PDF range reads
+
+  GatewayTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "20" }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{ CertificateArn: !Ref ApiCertificate }]
+      DefaultActions:
+        - { Type: forward, TargetGroupArn: !Ref GatewayTargetGroup }
+
+  ApiDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+
+  # ------------------------------------------------------------- ECS shared
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: bookstream
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/bookstream
+      RetentionInDays: 14
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-app-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+
+  Namespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: bookstream.local
+      Vpc: !Ref Vpc
+
+  RedisDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: redis
+      NamespaceId: !Ref Namespace
+      DnsConfig: { DnsRecords: [{ Type: A, TTL: 10 }], RoutingPolicy: MULTIVALUE }
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  KafkaDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: kafka
+      NamespaceId: !Ref Namespace
+      DnsConfig: { DnsRecords: [{ Type: A, TTL: 10 }], RoutingPolicy: MULTIVALUE }
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  AuthDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: auth
+      NamespaceId: !Ref Namespace
+      DnsConfig: { DnsRecords: [{ Type: A, TTL: 10 }], RoutingPolicy: MULTIVALUE }
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  BookDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: book
+      NamespaceId: !Ref Namespace
+      DnsConfig: { DnsRecords: [{ Type: A, TTL: 10 }], RoutingPolicy: MULTIVALUE }
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  StreamDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: stream
+      NamespaceId: !Ref Namespace
+      DnsConfig: { DnsRecords: [{ Type: A, TTL: 10 }], RoutingPolicy: MULTIVALUE }
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  # ------------------------------------------------------------------- Redis
+  # Shared by gateway (session lookup), auth (sessions) and book (catalog cache).
+  # Swap for ElastiCache by pointing REDIS_HOST at its endpoint.
+  RedisTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-redis
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: redis
+          Image: public.ecr.aws/docker/library/redis:7.4-alpine
+          Essential: true
+          EntryPoint: [sh, -c]
+          Command:
+            - exec redis-server --requirepass "$REDIS_PASSWORD" --save '' --appendonly no --maxmemory 256mb --maxmemory-policy volatile-lru
+          PortMappings: [{ ContainerPort: 6379 }]
+          Secrets:
+            - { Name: REDIS_PASSWORD, ValueFrom: !Sub "${AppSecretArn}:REDIS_PASSWORD::" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: redis }
+
+  RedisService:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: redis
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref RedisTask
+      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      ServiceRegistries: [{ RegistryArn: !GetAtt RedisDiscovery.Arn }]
+
+  # ------------------------------------------------------------------- Kafka
+  # Single-broker KRaft (no ZooKeeper). Topics: book-catalog-events, book-events.
+  # Swap for Amazon MSK by pointing KAFKA_BROKER at its bootstrap servers.
+  KafkaTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-kafka
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: kafka
+          Image: apache/kafka:3.9.0
+          Essential: true
+          PortMappings: [{ ContainerPort: 9092 }]
+          Environment:
+            - { Name: KAFKA_NODE_ID, Value: "1" }
+            - { Name: KAFKA_PROCESS_ROLES, Value: "broker,controller" }
+            - { Name: KAFKA_LISTENERS, Value: "PLAINTEXT://:9092,CONTROLLER://:9093" }
+            - { Name: KAFKA_ADVERTISED_LISTENERS, Value: "PLAINTEXT://kafka.bookstream.local:9092" }
+            - { Name: KAFKA_CONTROLLER_LISTENER_NAMES, Value: CONTROLLER }
+            - { Name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, Value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" }
+            - { Name: KAFKA_CONTROLLER_QUORUM_VOTERS, Value: "1@localhost:9093" }
+            - { Name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, Value: "1" }
+            - { Name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, Value: "1" }
+            - { Name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, Value: "1" }
+            - { Name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, Value: "0" }
+            - { Name: KAFKA_NUM_PARTITIONS, Value: "3" }
+            - { Name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, Value: "true" }
+            - { Name: KAFKA_HEAP_OPTS, Value: "-Xms512m -Xmx512m" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: kafka }
+
+  KafkaService:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: kafka
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref KafkaTask
+      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      ServiceRegistries: [{ RegistryArn: !GetAtt KafkaDiscovery.Arn }]
+
+  # -------------------------------------------------------------- auth-service
+  AuthTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-auth
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: auth
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/bookstream/auth-service:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 3001 }]
+          Environment:
+            - { Name: PORT, Value: "3001" }
+            - { Name: NODE_ENV, Value: production }
+            - { Name: REDIS_HOST, Value: redis.bookstream.local }
+            - { Name: REDIS_PORT, Value: "6379" }
+            - { Name: FRONTEND_URL, Value: !Ref FrontendOrigin }
+            - { Name: ENABLE_DUMMY_LOGIN, Value: !Ref EnableDummyLogin }
+            - { Name: GOOGLE_CALLBACK_URL, Value: !Sub "https://${ApiDomainName}/api/v1/auth/oauth2/redirect/google" }
+          Secrets:
+            - { Name: DATABASE_URL, ValueFrom: !Sub "${AppSecretArn}:DATABASE_URL::" }
+            - { Name: REDIS_PASSWORD, ValueFrom: !Sub "${AppSecretArn}:REDIS_PASSWORD::" }
+            - !If [GoogleLogin, { Name: GOOGLE_CLIENT_ID, ValueFrom: !Sub "${AppSecretArn}:GOOGLE_CLIENT_ID::" }, !Ref AWS::NoValue]
+            - !If [GoogleLogin, { Name: GOOGLE_CLIENT_SECRET, ValueFrom: !Sub "${AppSecretArn}:GOOGLE_CLIENT_SECRET::" }, !Ref AWS::NoValue]
+          HealthCheck:
+            Command: [CMD-SHELL, "node -e \"fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))\""]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: auth }
+
+  AuthService:
+    Type: AWS::ECS::Service
+    DependsOn: RedisService
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: auth-service
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref AuthTask
+      DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      ServiceRegistries: [{ RegistryArn: !GetAtt AuthDiscovery.Arn }]
+
+  # -------------------------------------------------------------- book-service
+  BookTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-book
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: book
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/bookstream/book-service:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 3002 }]
+          Environment:
+            - { Name: PORT, Value: "3002" }
+            - { Name: NODE_ENV, Value: production }
+            - { Name: REDIS_HOST, Value: redis.bookstream.local }
+            - { Name: REDIS_PORT, Value: "6379" }
+            - { Name: KAFKA_BROKER, Value: "kafka.bookstream.local:9092" }
+            - { Name: BOOK_CACHE_TTL_SECONDS, Value: "300" }
+          Secrets:
+            - { Name: DATABASE_URL, ValueFrom: !Sub "${AppSecretArn}:DATABASE_URL::" }
+            - { Name: REDIS_PASSWORD, ValueFrom: !Sub "${AppSecretArn}:REDIS_PASSWORD::" }
+            - { Name: CLOUDINARY_NAME, ValueFrom: !Sub "${AppSecretArn}:CLOUDINARY_NAME::" }
+            - { Name: CLOUDINARY_API_KEY, ValueFrom: !Sub "${AppSecretArn}:CLOUDINARY_API_KEY::" }
+            - { Name: CLOUDINARY_API_SECRET, ValueFrom: !Sub "${AppSecretArn}:CLOUDINARY_API_SECRET::" }
+          HealthCheck:
+            Command: [CMD-SHELL, "node -e \"fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))\""]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: book }
+
+  BookService:
+    Type: AWS::ECS::Service
+    DependsOn: [RedisService, KafkaService]
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: book-service
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref BookTask
+      DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      ServiceRegistries: [{ RegistryArn: !GetAtt BookDiscovery.Arn }]
+
+  # ------------------------------------------------------------ stream-service
+  StreamTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-stream
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: stream
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/bookstream/stream-service:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 3003 }]
+          Environment:
+            - { Name: PORT, Value: "3003" }
+            - { Name: NODE_ENV, Value: production }
+            - { Name: KAFKA_BROKER, Value: "kafka.bookstream.local:9092" }
+          Secrets:
+            - { Name: DATABASE_URL, ValueFrom: !Sub "${AppSecretArn}:DATABASE_URL::" }
+          HealthCheck:
+            Command: [CMD-SHELL, "node -e \"fetch('http://127.0.0.1:3003/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))\""]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: stream }
+
+  StreamService:
+    Type: AWS::ECS::Service
+    DependsOn: KafkaService
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: stream-service
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref StreamTask
+      DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      ServiceRegistries: [{ RegistryArn: !GetAtt StreamDiscovery.Arn }]
+
+  # --------------------------------------------------------------- api-gateway
+  GatewayTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: bookstream-gateway
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/bookstream/api-gateway:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 3000 }]
+          Environment:
+            - { Name: PORT, Value: "3000" }
+            - { Name: NODE_ENV, Value: production }
+            - { Name: TRUST_PROXY_HOPS, Value: "1" }
+            - { Name: LOG_LEVEL, Value: info }
+            - { Name: FRONTEND_URL, Value: !Ref FrontendOrigin }
+            - { Name: RATE_LIMIT_MAX_REQUESTS, Value: !Ref RateLimitMaxRequests }
+            - { Name: REDIS_HOST, Value: redis.bookstream.local }
+            - { Name: REDIS_PORT, Value: "6379" }
+            - { Name: AUTH_SERVICE_URL, Value: "http://auth.bookstream.local:3001" }
+            - { Name: BOOKS_SERVICE_URL, Value: "http://book.bookstream.local:3002" }
+            - { Name: STREAM_SERVICE_URL, Value: "http://stream.bookstream.local:3003" }
+          Secrets:
+            - { Name: REDIS_PASSWORD, ValueFrom: !Sub "${AppSecretArn}:REDIS_PASSWORD::" }
+            - { Name: AUTH_JWT_SECRET, ValueFrom: !Sub "${AppSecretArn}:AUTH_JWT_SECRET::" }
+            - { Name: GATEWAY_JWT_SECRET, ValueFrom: !Sub "${AppSecretArn}:GATEWAY_JWT_SECRET::" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: gateway }
+
+  GatewayService:
+    Type: AWS::ECS::Service
+    DependsOn: [HttpsListener, AuthService, BookService, StreamService]
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: api-gateway
+      LaunchType: FARGATE
+      DesiredCount: !Ref GatewayDesiredCount
+      TaskDefinition: !Ref GatewayTask
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      DeploymentConfiguration: { MinimumHealthyPercent: 100, MaximumPercent: 200 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      LoadBalancers:
+        - { ContainerName: gateway, ContainerPort: 3000, TargetGroupArn: !Ref GatewayTargetGroup }
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${ApiDomainName}"
+  LoadBalancerDns:
+    Value: !GetAtt LoadBalancer.DNSName
+  ClusterName:
+    Value: !Ref Cluster
+  LogGroup:
+    Value: !Ref LogGroup
